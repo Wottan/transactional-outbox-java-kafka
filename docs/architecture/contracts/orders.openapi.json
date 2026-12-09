@@ -1,0 +1,440 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Orders API",
+    "version": "1.0.0",
+    "description": "Local lab API. CREATED means that the order database transaction committed. Publication and stock reservation run asynchronously. The API binds to loopback, rejects Origin headers and requires the configured local Host authority. CORS is disabled. Forwarded and X-Forwarded-* headers do not establish trust or routing."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:38081"
+    }
+  ],
+  "security": [],
+  "paths": {
+    "/api/v1/orders": {
+      "post": {
+        "operationId": "createOrder",
+        "summary": "Create an order",
+        "description": "A valid order commits with its outbox event even if Kafka is unavailable. Each successful request creates a new order.",
+        "parameters": [
+          {
+            "name": "X-Correlation-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            },
+            "description": "Optional correlation UUID. The service generates one when omitted.",
+            "example": "123e4567-e89b-42d3-a456-426614174002"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateOrderRequest"
+              },
+              "example": {
+                "items": [
+                  {
+                    "sku": "LAB-A",
+                    "quantity": 2
+                  }
+                ]
+              }
+            }
+          },
+          "description": "JSON body of up to 16384 bytes. The limit also applies without Content-Length."
+        },
+        "responses": {
+          "201": {
+            "description": "Order and outbox event committed locally.",
+            "headers": {
+              "X-Correlation-Id": {
+                "description": "Persisted order correlation identifier.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              },
+              "Location": {
+                "description": "Path of the created resource.",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                },
+                "example": "/api/v1/orders/123e4567-e89b-42d3-a456-426614174000"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Order"
+                },
+                "example": {
+                  "orderId": "123e4567-e89b-42d3-a456-426614174000",
+                  "status": "CREATED",
+                  "createdAt": "2026-12-06T12:30:00Z",
+                  "correlationId": "123e4567-e89b-42d3-a456-426614174002",
+                  "items": [
+                    {
+                      "sku": "LAB-A",
+                      "quantity": 2
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON, field validation failure, duplicate SKU or invalid correlation identifier.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "about:blank",
+                  "title": "Invalid request",
+                  "status": 400,
+                  "code": "INVALID_REQUEST"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Request with an Origin header or a Host authority that does not match the configured loopback address. HTTP protocol errors may be rejected before application handling.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "about:blank",
+                  "title": "Untrusted request",
+                  "status": 403,
+                  "code": "UNTRUSTED_REQUEST"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body exceeds 16384 bytes.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "about:blank",
+                  "title": "Request too large",
+                  "status": 413,
+                  "code": "REQUEST_TOO_LARGE"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content type other than application/json.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "about:blank",
+                  "title": "Unsupported media type",
+                  "status": 415,
+                  "code": "UNSUPPORTED_MEDIA_TYPE"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Non-transient error while persisting the order or outbox event.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "about:blank",
+                  "title": "Order persistence failed",
+                  "status": 500,
+                  "code": "ORDER_PERSISTENCE_FAILED"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The order database is temporarily unavailable (ORDERS_UNAVAILABLE), or the COMMIT outcome is unknown (ORDER_COMMIT_UNKNOWN). The order and event may both exist in the latter case. A retry of this POST may create a second order.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "about:blank",
+                  "title": "Orders unavailable",
+                  "status": 503,
+                  "code": "ORDERS_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/orders/{orderId}": {
+      "parameters": [
+        {
+          "name": "orderId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "example": "123e4567-e89b-42d3-a456-426614174000"
+        }
+      ],
+      "get": {
+        "operationId": "getOrder",
+        "summary": "Get an order by ID",
+        "responses": {
+          "200": {
+            "description": "Persisted order representation.",
+            "headers": {
+              "X-Correlation-Id": {
+                "description": "Persisted order correlation identifier.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Order"
+                },
+                "example": {
+                  "orderId": "123e4567-e89b-42d3-a456-426614174000",
+                  "status": "CREATED",
+                  "createdAt": "2026-12-06T12:30:00Z",
+                  "correlationId": "123e4567-e89b-42d3-a456-426614174002",
+                  "items": [
+                    {
+                      "sku": "LAB-A",
+                      "quantity": 2
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid order identifier.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "about:blank",
+                  "title": "Invalid request",
+                  "status": 400,
+                  "code": "INVALID_REQUEST"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Request with an Origin header or a Host authority that does not match the configured loopback address. HTTP protocol errors may be rejected before application handling.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "about:blank",
+                  "title": "Untrusted request",
+                  "status": 403,
+                  "code": "UNTRUSTED_REQUEST"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Order not found.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "about:blank",
+                  "title": "Order not found",
+                  "status": 404,
+                  "code": "ORDER_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Non-transient internal error with SQL details withheld.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "about:blank",
+                  "title": "Order read failed",
+                  "status": 500,
+                  "code": "ORDER_READ_FAILED"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The order database is temporarily unavailable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "about:blank",
+                  "title": "Orders unavailable",
+                  "status": 503,
+                  "code": "ORDERS_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "OrderItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sku",
+          "quantity"
+        ],
+        "properties": {
+          "sku": {
+            "type": "string",
+            "pattern": "^[A-Z0-9][A-Z0-9_-]{0,31}$"
+          },
+          "quantity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          }
+        }
+      },
+      "CreateOrderRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "description": "Each SKU must occur once. Items may be submitted in any order.",
+            "items": {
+              "$ref": "#/components/schemas/OrderItem"
+            }
+          }
+        }
+      },
+      "Order": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "orderId",
+          "status",
+          "createdAt",
+          "correlationId",
+          "items"
+        ],
+        "properties": {
+          "orderId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "CREATED"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "Z$"
+          },
+          "correlationId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "description": "Each SKU must occur once. The producer sorts persisted items by ascending ASCII SKU.",
+            "items": {
+              "$ref": "#/components/schemas/OrderItem"
+            }
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status",
+          "code"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference",
+            "default": "about:blank"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599
+          },
+          "code": {
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9_]*$"
+          }
+        }
+      }
+    }
+  }
+}

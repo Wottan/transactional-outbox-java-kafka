@@ -1,0 +1,57 @@
+server:
+  address: 127.0.0.1
+  port: 38082
+  forward-headers-strategy: none
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-binding-errors: never
+
+spring:
+  application:
+    name: inventory-service
+  datasource:
+    url: ${INVENTORY_DB_URL:jdbc:postgresql://127.0.0.1:35432/inventory_db}
+    username: inventory_runtime
+    password: ${INVENTORY_DB_RUNTIME_PASSWORD}
+    hikari:
+      connection-timeout: 1000
+      schema: inventory_app
+      data-source-properties:
+        socketTimeout: 5
+  flyway:
+    url: ${INVENTORY_DB_URL:jdbc:postgresql://127.0.0.1:35432/inventory_db}
+    user: inventory_migrator
+    password: ${INVENTORY_DB_MIGRATOR_PASSWORD}
+    default-schema: inventory_app
+    create-schemas: false
+    clean-disabled: true
+    validate-on-migrate: true
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:39092}
+    admin:
+      fail-fast: false
+      auto-create: false
+    consumer:
+      group-id: inventory-orders-v1
+      enable-auto-commit: false
+      auto-offset-reset: earliest
+      max-poll-records: 1
+      properties:
+        max.poll.interval.ms: 60000
+    listener:
+      ack-mode: manual
+      async-acks: false
+
+management:
+  endpoints:
+    access:
+      default: none
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      access: read-only
+      show-details: never
+      show-components: never

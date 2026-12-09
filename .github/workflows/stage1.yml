@@ -1,0 +1,117 @@
+name: Stage 1 validation
+
+on:
+  pull_request:
+  push:
+    branches: [feature/pub-004-transactional-outbox]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Set the evidence directory
+        shell: bash
+        run: echo "STAGE1_EVIDENCE=$RUNNER_TEMP/pub004-stage1-evidence" >> "$GITHUB_ENV"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Prepare the two images once
+        id: prepare
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path $env:STAGE1_EVIDENCE | Out-Null
+          $runId = [Guid]::NewGuid().ToString('N')
+          $record = Join-Path $env:STAGE1_EVIDENCE 'run.json'
+          ./scripts/Prepare-Stage1Images.ps1 -RunId $runId -RecordPath $record -NoCache
+          . ./scripts/Stage1ImageRun.ps1
+          $null = Read-Stage1ImageRun $record
+      - name: Scan both image archives
+        id: security
+        shell: bash
+        run: |
+          tool_dir=$(mktemp -d)
+          release='https://github.com/aquasecurity/trivy/releases/download/v0.70.0'
+          archive='trivy_0.70.0_Linux-64bit.tar.gz'
+          curl -fsSL "$release/$archive" -o "$tool_dir/$archive"
+          curl -fsSL "$release/trivy_0.70.0_checksums.txt" -o "$tool_dir/checksums.txt"
+          (
+            cd "$tool_dir"
+            grep -E '^[[:xdigit:]]{64} +\*?trivy_0\.70\.0_Linux-64bit\.tar\.gz$' checksums.txt \
+              | tee "$STAGE1_EVIDENCE/trivy-publisher-checksum.txt" \
+              | sha256sum --check --strict
+            tar -xzf "$archive" trivy
+          )
+          export STAGE1_TRIVY="$tool_dir/trivy"
+          "$STAGE1_TRIVY" --version | tee "$STAGE1_EVIDENCE/trivy-version.txt"
+          grep -Fx 'Version: 0.70.0' "$STAGE1_EVIDENCE/trivy-version.txt"
+          python3 scripts/Scan-Stage1Images.py
+      - name: Download the approved Temurin archive
+        id: jdk_archive
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz"
+          curl --fail --location --silent --show-error \
+            'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz' \
+            --output "$archive"
+          echo "bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e  $archive" | sha256sum --check
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        id: java
+        if: ${{ !cancelled() && steps.jdk_archive.outcome == 'success' }}
+        with:
+          distribution: jdkfile
+          java-version: '21'
+          jdkFile: ${{ runner.temp }}/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz
+      - name: Generate the dependency SBOM
+        id: sbom
+        if: ${{ !cancelled() && steps.java.outcome == 'success' }}
+        shell: bash
+        run: |
+          status=0
+          sh ./mvnw -B org.cyclonedx:cyclonedx-maven-plugin:2.9.2:makeAggregateBom || status=$?
+          printf '%s\n' "$status" > "$STAGE1_EVIDENCE/sbom.exit"
+          [ "$status" -eq 0 ] || exit "$status"
+          cp target/bom.json "$STAGE1_EVIDENCE/bom.json"
+          (cd "$STAGE1_EVIDENCE"; sha256sum bom.json > bom.sha256)
+      - name: Validate using the scanned images
+        id: tests
+        if: ${{ success() && steps.security.outcome == 'success' && steps.sbom.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          ./scripts/Validate-Stage1Checkout.ps1 -Reuse -RecordPath (Join-Path $env:STAGE1_EVIDENCE 'run.json')
+      - name: Record step and test outcomes
+        if: ${{ always() }}
+        shell: pwsh
+        env:
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          SECURITY_OUTCOME: ${{ steps.security.outcome }}
+          SBOM_OUTCOME: ${{ steps.sbom.outcome }}
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:STAGE1_EVIDENCE | Out-Null
+          $reports = @(foreach ($module in 'order-service', 'inventory-service') {
+            foreach ($engine in 'surefire', 'failsafe') {
+              foreach ($file in Get-ChildItem "$module/target/$engine-reports" -Filter 'TEST-*.xml' -ErrorAction SilentlyContinue) {
+                $suite = ([xml](Get-Content -LiteralPath $file.FullName -Raw)).testsuite
+                @{
+                  module = $module; engine = $engine; tests = [int]$suite.tests
+                  failures = [int]$suite.failures; errors = [int]$suite.errors; skipped = [int]$suite.skipped
+                }
+              }
+            }
+          })
+          @{
+            commit = $env:GITHUB_SHA; prepare = $env:PREPARE_OUTCOME; security = $env:SECURITY_OUTCOME
+            sbom = $env:SBOM_OUTCOME; tests = $env:TEST_OUTCOME; suites = $reports
+          } | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $env:STAGE1_EVIDENCE 'results.json')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: stage1-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pub004-stage1-evidence
+          if-no-files-found: error
