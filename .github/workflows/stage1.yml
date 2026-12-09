@@ -50,6 +50,82 @@ jobs:
           "$STAGE1_TRIVY" --version | tee "$STAGE1_EVIDENCE/trivy-version.txt"
           grep -Fx 'Version: 0.70.0' "$STAGE1_EVIDENCE/trivy-version.txt"
           python3 scripts/Scan-Stage1Images.py
+      - name: Smoke test the scanned Kafka image
+        id: kafka_smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = $env:STAGE1_EVIDENCE
+          . ./scripts/Stage1ImageRun.ps1
+          $run = Read-Stage1ImageRun (Join-Path $evidence 'run.json')
+          $trivyPath = Join-Path $evidence 'kafka-trivy.json'
+          $trivy = Get-Content -LiteralPath $trivyPath -Raw | ConvertFrom-Json
+          $oci = Get-Content -LiteralPath (Join-Path $evidence 'kafka-oci.json') -Raw | ConvertFrom-Json
+          $summary = Get-Content -LiteralPath (Join-Path $evidence 'trivy-summary.json') -Raw | ConvertFrom-Json
+          $scan = $summary.images.kafka
+          $imageId = $run.images.kafka.id
+          $reportDigest = 'sha256:' + (Get-FileHash -LiteralPath $trivyPath).Hash.ToLowerInvariant()
+          if ($summary.commit -cne $env:GITHUB_SHA -or $summary.runId -cne $run.runId -or
+              $scan.status -cne 'scanned' -or $scan.imageId -cne $imageId -or
+              $trivy.Metadata.ImageID -cne $imageId -or $oci.configDigest -cne $imageId -or
+              $oci.platform -cne $run.images.kafka.platform -or
+              $oci.manifestDigest -cne $scan.ociManifestDigest -or $scan.reportDigest -cne $reportDigest) {
+            throw 'Kafka image and Trivy evidence do not match'
+          }
+          $env:PUB004_POSTGRES_IMAGE = $run.images.postgres.tag
+          $env:PUB004_KAFKA_IMAGE = $run.images.kafka.tag
+          foreach ($line in Select-String -LiteralPath infra/.env.example -Pattern '^[A-Z_]+=$') {
+            $name = $line.Line.TrimEnd('=')
+            $value = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
+            [Environment]::SetEnvironmentVariable($name, $value)
+          }
+          $project = "pub004-kafka-smoke-$($run.runId)"
+          $compose = @('compose', '-p', $project, '-f', 'infra/docker-compose.yml',
+              '-f', 'infra/docker-compose.security-candidate.yml')
+          $result = [ordered]@{
+            status = 'failed'; project = $project; runId = $run.runId
+            imageId = $imageId; manifestDigest = $oci.manifestDigest; trivyReportDigest = $reportDigest
+          }
+          try {
+            Invoke-Stage1Docker @compose up -d --no-deps --pull never --no-build --wait --wait-timeout 75 kafka
+            $broker = Invoke-Stage1Docker @compose ps -q kafka
+            $result.brokerImageId = Invoke-Stage1Docker inspect --format '{{.Image}}' $broker
+            $result.health = Invoke-Stage1Docker inspect --format '{{.State.Health.Status}}' $broker
+            if ($result.brokerImageId -cne $imageId -or $result.health -cne 'healthy') {
+              throw 'Broker identity or health mismatch'
+            }
+            Invoke-Stage1Docker @compose up -d --no-deps --pull never --no-build kafka-bootstrap
+            $bootstrap = Invoke-Stage1Docker @compose ps -aq kafka-bootstrap
+            $result.bootstrapImageId = Invoke-Stage1Docker inspect --format '{{.Image}}' $bootstrap
+            $result.bootstrapExit = & timeout 90s docker wait $bootstrap
+            if ($LASTEXITCODE -or $result.bootstrapExit -cne '0' -or $result.bootstrapImageId -cne $imageId) {
+              throw 'Kafka bootstrap failed or used a different image'
+            }
+            $quorum = Invoke-Stage1Docker @compose exec -T kafka /opt/kafka/bin/kafka-metadata-quorum.sh --bootstrap-server kafka:9092 describe --status
+            $quorum | Set-Content (Join-Path $evidence 'kafka-smoke-kraft.txt')
+            if (($quorum -join "`n") -notmatch '(?m)^LeaderId:\s*1\s*$' -or
+                ($quorum -join "`n") -notmatch '(?m)^ClusterId:\s*\S+') {
+              throw 'KRaft quorum has no expected cluster or active leader'
+            }
+            $topic = Invoke-Stage1Docker @compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic orders.created.v1
+            $topic | Set-Content (Join-Path $evidence 'kafka-smoke-topic.txt')
+            $description = $topic -join "`n"
+            $partitions = [regex]::Matches($description, '(?m)^\s*Topic:\s+orders\.created\.v1\s+Partition:\s+([0-2])\s+Leader:\s+1\s+Replicas:\s+1(?=\s|$)')
+            if ($description -notmatch 'PartitionCount:\s+3\s+ReplicationFactor:\s+1(?=\s|$)' -or
+                $partitions.Count -ne 3 -or @(($partitions | ForEach-Object { $_.Groups[1].Value }) | Sort-Object -Unique).Count -ne 3) {
+              throw 'Unexpected partition count, leader, or replication factor'
+            }
+            $result.status = 'passed'
+          } finally {
+            try {
+              docker @compose logs --no-color kafka kafka-bootstrap *> (Join-Path $evidence 'kafka-smoke.log')
+              Invoke-Stage1Docker @compose stop --timeout 10 kafka-bootstrap kafka
+              $result.cleanup = 'stopped'
+              Invoke-Stage1Docker @compose ps -a | Set-Content (Join-Path $evidence 'kafka-smoke-stopped.txt')
+            } finally {
+              $result | ConvertTo-Json | Set-Content (Join-Path $evidence 'kafka-smoke.json')
+            }
+          }
       - name: Download the approved Temurin archive
         id: jdk_archive
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
@@ -90,6 +166,7 @@ jobs:
         env:
           PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
           SECURITY_OUTCOME: ${{ steps.security.outcome }}
+          KAFKA_SMOKE_OUTCOME: ${{ steps.kafka_smoke.outcome }}
           SBOM_OUTCOME: ${{ steps.sbom.outcome }}
           TEST_OUTCOME: ${{ steps.tests.outcome }}
         run: |
@@ -107,6 +184,7 @@ jobs:
           })
           @{
             commit = $env:GITHUB_SHA; prepare = $env:PREPARE_OUTCOME; security = $env:SECURITY_OUTCOME
+            kafkaSmoke = $env:KAFKA_SMOKE_OUTCOME
             sbom = $env:SBOM_OUTCOME; tests = $env:TEST_OUTCOME; suites = $reports
           } | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $env:STAGE1_EVIDENCE 'results.json')
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
