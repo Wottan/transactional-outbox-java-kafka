@@ -3,10 +3,10 @@
   "alpineBranch": "v3.24",
   "postgresVersion": "16.16",
   "kafkaVersion": "4.3.2",
-  "goVersion": "1.27.4",
+  "goVersion": "1.27.5",
   "gosuVersion": "1.20",
   "gosuCommit": "29b939aa5bd4dc588af765b8248f6e39150d2565",
-  "goBuilder": "docker.io/library/golang@sha256:ea30e25680a5470bac02b08bb0e0a735fb75bd0ab7d431b9b95ee0abef362586",
+  "goBuilder": "docker.io/library/golang@sha256:6fe2543c0b54c17b8b2f76b53fa15c6b4136bcf5bbb2f3f142546d688ca39ae8",
   "inputs": [
     {
       "path": "apk/apk-tools-3.0.11-r0.apk",
@@ -139,6 +139,16 @@
       ]
     },
     {
+      "path": "apk/sqlite-libs-3.54.1-r0.apk",
+      "version": "3.54.1-r0",
+      "sha256": "af2609a06b57442f410b6e49d8037243d6fd4a5d9810449ba29f7f00383217a9",
+      "source": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/sqlite-libs-3.54.1-r0.apk",
+      "size": 891644,
+      "contexts": [
+        "kafka"
+      ]
+    },
+    {
       "path": "apk/ssl_client-1.37.0-r32.apk",
       "sha256": "4e3079af6bfb7ff406283fca446100744543defdbae4baa61b1787028e4d7739",
       "source": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/ssl_client-1.37.0-r32.apk",
@@ -251,7 +261,7 @@
     },
     {
       "path": "postgres/Dockerfile",
-      "sha256": "d84671e1d8340dfd1f668599607331b5de1236e2f48cf7d9086d5a5ac8cfa8d4",
+      "sha256": "c8ae8a911faa7a119f1f603a31f627ef00285c613826d1f855e45ad6b30a96f6",
       "source": "approved postgres context",
       "size": 769,
       "contexts": [

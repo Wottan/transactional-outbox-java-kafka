@@ -10,6 +10,12 @@ import tarfile
 import tempfile
 from datetime import datetime, timezone
 
+INFORMATIONAL_WARNINGS = (
+    'This OS version is not on the EOL list\tfamily="alpine" version="3.24"',
+    "Using severities from other vendors for some vulnerabilities. Read "
+    "https://trivy.dev/docs/v0.70/guide/scanner/vulnerability#severity-selection for details.",
+)
+
 
 def digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
@@ -105,11 +111,47 @@ def evaluate(report, identity, name):
         for row in results
     ):
         raise ValueError("Missing Kafka broker JAR package inventory")
+    if name == "postgres" and not any(
+        row.get("Class") == "lang-pkgs" and row.get("Type") == "gobinary"
+        and row.get("Target", "").lstrip("/") == "usr/local/bin/gosu"
+        and any(pkg.get("Name") == "stdlib" for pkg in row.get("Packages") or [])
+        for row in results
+    ):
+        raise ValueError("Missing gosu Go standard library inventory")
     return [
         {key: finding.get(key) for key in ("VulnerabilityID", "PkgName", "InstalledVersion",
                                           "FixedVersion", "Severity")}
         for row in results for finding in row.get("Vulnerabilities") or []
     ]
+
+
+def assess_scan(report, identity, name, returncode, stderr):
+    findings = evaluate(report, identity, name)
+    diagnostics = [
+        line for line in stderr.splitlines()
+        if re.search(r"\s(?:WARN|ERROR|FATAL)\s", line)
+    ]
+    unexpected = [
+        line for line in diagnostics
+        if not any(line.endswith("\tWARN\t" + message) for message in INFORMATIONAL_WARNINGS)
+    ]
+    by_severity = {}
+    for item in findings:
+        by_severity.setdefault(item["Severity"] or "UNKNOWN", []).append(item)
+    blocking = by_severity.get("HIGH", []) + by_severity.get("CRITICAL", [])
+    status = "scanned"
+    if returncode or unexpected:
+        status = "error"
+    elif blocking:
+        status = "blocked"
+    return {
+        "status": status,
+        "exitCode": returncode,
+        "diagnostics": diagnostics,
+        "unexpectedDiagnostics": unexpected,
+        "findingsBySeverity": by_severity,
+        "blocking": blocking,
+    }
 
 
 def scan_image(trivy, cache, evidence, image, name):
@@ -128,14 +170,14 @@ def scan_image(trivy, cache, evidence, image, name):
             "--scanners", "vuln", "--pkg-types", "os,library", "--list-all-pkgs",
             "--format", "json", "--output", str(report_path), "--no-progress",
         ], evidence, f"{name}-trivy")
-        if result.returncode or re.search(r"\b(?:WARN|ERROR|FATAL)\b", result.stderr):
-            raise ValueError("Trivy failed or reported diagnostics requiring review")
-        findings = evaluate(json.loads(report_path.read_text(encoding="utf-8")), identity, name)
-        blocking = [item for item in findings if item["Severity"] in {"HIGH", "CRITICAL"}]
-        medium = [item for item in findings if item["Severity"] == "MEDIUM"]
-        return {"status": "blocked" if blocking else "scanned", "blocking": blocking, "medium": medium,
-                "ociManifestDigest": identity["manifestDigest"], "imageId": image["id"],
-                "reportDigest": digest(report_path.read_bytes())}
+        report_bytes = report_path.read_bytes()
+        assessment = assess_scan(json.loads(report_bytes), identity, name, result.returncode, result.stderr)
+        return {
+            **assessment,
+            "ociManifestDigest": identity["manifestDigest"],
+            "imageId": image["id"],
+            "reportDigest": digest(report_bytes),
+        }
 
 
 def main():
@@ -157,7 +199,8 @@ def main():
     finally:
         store(evidence / "trivy-summary.json", summary)
     for name, result in summary["images"].items():
-        print(f"{name}: {result['status']}, {len(result.get('medium', []))} medium findings")
+        counts = {severity: len(items) for severity, items in result.get("findingsBySeverity", {}).items()}
+        print(f"{name}: {result['status']}, severity counts: {counts}")
     if any(result["status"] != "scanned" for result in summary["images"].values()):
         raise SystemExit("Image security checks did not pass")
 
