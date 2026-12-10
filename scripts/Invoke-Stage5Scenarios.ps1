@@ -126,7 +126,8 @@ function Get-InventoryRow([string]$EventId) {
 }
 
 try {
-    if (!$env:JAVA_HOME -or !(Test-Path (Join-Path $env:JAVA_HOME 'bin/java'))) { throw 'Approved JDK must be available through JAVA_HOME.' }
+    $javaExecutable = if ($IsWindows) { 'bin/java.exe' } else { 'bin/java' }
+    if (!$env:JAVA_HOME -or !(Test-Path (Join-Path $env:JAVA_HOME $javaExecutable))) { throw 'Approved JDK must be available through JAVA_HOME.' }
     $script:envNames = @('ORDERS_DB_URL','ORDERS_DB_RUNTIME_PASSWORD','ORDERS_DB_MIGRATOR_PASSWORD','INVENTORY_DB_URL','INVENTORY_DB_RUNTIME_PASSWORD','INVENTORY_DB_MIGRATOR_PASSWORD','KAFKA_BOOTSTRAP_SERVERS')
     $script:passwords = [ordered]@{
         POSTGRES_PASSWORD = [Guid]::NewGuid().ToString('N')
@@ -213,7 +214,8 @@ try {
     $producerArgs = $compose + @('exec','-T','kafka','/opt/kafka/bin/kafka-console-producer.sh','--bootstrap-server','kafka:9092','--topic','orders.created.v1','--property','parse.key=true','--property','key.separator=|')
     $replayLine | & docker @producerArgs 2>&1 | Out-File -LiteralPath (Join-Path $EvidenceDirectory 'stage5-replay-producer.log') -Encoding utf8
     if ($LASTEXITCODE -ne 0) { throw 'P13 duplicate event replay could not be published.' }
-    Wait-Until { Select-String -Path (Join-Path $EvidenceDirectory 'inventory-*.out.log') -Pattern "outcome=DUPLICATE eventId=$([regex]::Escape($replay.eventId))" -Quiet } 'consumer duplicate outcome for the replayed eventId' 60
+    $duplicateLogPattern = "Inventory eventId=$([regex]::Escape($replay.eventId))\s+correlationId=\S+\s+outcome=DUPLICATE(?:\s|$)"
+    Wait-Until { Select-String -Path (Join-Path $EvidenceDirectory 'inventory-*.out.log') -Pattern $duplicateLogPattern -Quiet } 'consumer duplicate outcome for the replayed eventId' 60
     if ([int](Invoke-Psql 'inventory_db' "SELECT count(*) FROM inventory_app.processed_order_events WHERE event_id='$($replay.eventId)'") -ne 1 -or
         [int](Invoke-Psql 'orders_db' 'SELECT count(*) FROM orders_app.orders') -ne $afterOrders -or
         [int](Invoke-Psql 'orders_db' 'SELECT count(*) FROM orders_app.outbox_events') -ne $afterOutbox -or
@@ -223,11 +225,9 @@ try {
         final=@{orders=$afterOrders;outbox=$afterOutbox;processed=$afterMarkers;stock=$afterStock};rows=@($p13); replayEventId=$replay.eventId; replayMarkerCount=1; replayStockUnchanged=$true}
 
     Invoke-Psql 'orders_db' @"
-CREATE SEQUENCE orders_app.stage5_relay_ack_witness;
 CREATE FUNCTION orders_app.stage5_hold_after_broker_ack() RETURNS trigger LANGUAGE plpgsql AS `$body`$
 BEGIN
  IF OLD.status='IN_FLIGHT' AND NEW.status='PUBLISHED' THEN
-  PERFORM nextval('orders_app.stage5_relay_ack_witness');
   PERFORM pg_advisory_xact_lock(424242);
  END IF;
  RETURN NEW;
@@ -243,7 +243,6 @@ CREATE TRIGGER stage5_hold_after_broker_ack BEFORE UPDATE ON orders_app.outbox_e
     $crashOrder = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:38081/api/v1/orders' -ContentType 'application/json' -Body $body -TimeoutSec 10
     $crashRows = (Get-OrderRows ([string]$crashOrder.orderId)) -split '\|'
     $crashEventId = $crashRows[2]
-    Wait-Until { [int](Invoke-Psql 'orders_db' "SELECT last_value FROM orders_app.stage5_relay_ack_witness") -eq 1 } 'P05 relay post-ACK finalization trigger' 60
     Wait-Until { [int](Invoke-Psql 'orders_db' "SELECT count(*) FROM pg_stat_activity a WHERE a.wait_event_type='Lock' AND ltrim(a.query) LIKE 'UPDATE orders_app.outbox_events%' AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid=ANY(pg_blocking_pids(a.pid)) AND l.locktype='advisory' AND l.objid=424242 AND l.granted)") -ge 1 } 'P05 relay transaction blocked after broker ACK' 15
     $preCrash = (Get-OrderRows ([string]$crashOrder.orderId)) -split '\|'
     if ($preCrash[4] -cne 'IN_FLIGHT' -or (Get-RelayAttempt $crashEventId) -ne 1) { throw 'P05 outbox row was not recoverable after its first claim.' }
