@@ -1,6 +1,8 @@
 package io.github.wottan.outbox.inventory;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -25,6 +27,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewTopic;
@@ -331,16 +334,21 @@ class InventoryConsumerIT {
                                     "--server.port=0", "--inventory.listener.enabled=false",
                                     "--spring.datasource.url=" + url, "--spring.datasource.password=" + runtime,
                                     "--spring.flyway.url=" + url, "--spring.flyway.password=" + migrator,
-                                    "--spring.kafka.bootstrap-servers=" + kafka.getBootstrapServers());
+                                    "--spring.kafka.bootstrap-servers=" + kafka.getBootstrapServers(),
+                                    "--spring.kafka.consumer.properties.default.api.timeout.ms=10000",
+                                    "--spring.kafka.consumer.properties.request.timeout.ms=5000");
                             var observer = DriverManager.getConnection(url, "postgres", adminPassword)) {
                         try (var sql = observer.createStatement()) {
                             sql.execute("INSERT INTO inventory_app.inventory_stock VALUES ('LAB-A', 10, now())");
                         }
                         var commitEntered = new CountDownLatch(1);
                         var releaseCommit = new CountDownLatch(1);
-                        var actualCommitFailure = new AtomicBoolean();
+                        var fixtureTimedOut = new AtomicBoolean();
+                        var delegatedCommitInvoked = new AtomicBoolean();
+                        var delegatedCommitFailure = new AtomicReference<Throwable>();
                         var consumerFactory = context.getBean(DefaultKafkaConsumerFactory.class);
-                        addCommitGate(consumerFactory, commitEntered, releaseCommit, actualCommitFailure);
+                        addCommitGate(consumerFactory, commitEntered, releaseCommit,
+                                fixtureTimedOut, delegatedCommitInvoked, delegatedCommitFailure);
                         var listener = context.getBean(KafkaListenerEndpointRegistry.class)
                                 .getListenerContainer(InventoryListener.LISTENER_ID);
                         Message first = message(2);
@@ -365,14 +373,30 @@ class InventoryConsumerIT {
                         boolean brokerStopped = false;
                         try {
                             // Allow a controlled broker shutdown so the same persisted log can recover cleanly.
-                            docker.stopContainerCmd(containerId).withTimeout(60).exec();
+                            docker.stopContainerCmd(containerId).withTimeout(30).exec();
                             brokerStopped = true;
                             await(() -> "exited".equals(
                                             docker.inspectContainerCmd(containerId).exec().getState().getStatus()),
-                                    "the same Kafka container to stop without removing its endpoint or storage");
+                                    "the same Kafka container to stop without removing its endpoint or storage",
+                                    Duration.ofSeconds(20));
                             releaseCommit.countDown();
-                            await(actualCommitFailure::get, "the delegated real commitSync to fail");
+                            await(() -> fixtureTimedOut.get() || delegatedCommitFailure.get() != null,
+                                    "the delegated commitSync result or an explicit fixture timeout",
+                                    Duration.ofSeconds(20));
+                            assertFalse(fixtureTimedOut.get(),
+                                    "the fixture latch must not be reported as a Kafka commit failure");
+                            assertTrue(delegatedCommitInvoked.get(),
+                                    "the real Kafka Consumer.commitSync method must be invoked");
+                            Throwable kafkaFailure = delegatedCommitFailure.get();
+                            assertNotNull(kafkaFailure, "Kafka commitSync must return its real client exception");
+                            System.out.printf("P11 delegated Kafka commitSync failure: %s: %s%n",
+                                    kafkaFailure.getClass().getName(), kafkaFailure.getMessage());
                             await(() -> !listener.isRunning(), "the inventory listener to fail-stop");
+                            var listenerStopped = new CountDownLatch(1);
+                            listener.stop(listenerStopped::countDown);
+                            assertTrue(listenerStopped.await(20, TimeUnit.SECONDS),
+                                    "the consumer must finish stopping before it is restarted");
+                            assertFalse(listener.isRunning(), "the old consumer must be fully stopped");
 
                             docker.startContainerCmd(containerId).exec();
                             brokerStopped = false;
@@ -594,7 +618,8 @@ class InventoryConsumerIT {
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static void addCommitGate(
             DefaultKafkaConsumerFactory factory, CountDownLatch entered, CountDownLatch release,
-            AtomicBoolean actualFailure) {
+            AtomicBoolean fixtureTimedOut, AtomicBoolean delegatedInvoked,
+            AtomicReference<Throwable> delegatedFailure) {
         factory.addPostProcessor(consumer -> (Consumer) Proxy.newProxyInstance(
                 Consumer.class.getClassLoader(), new Class<?>[]{Consumer.class}, (proxy, method, args) -> {
                     if (method.getName().equals("commitSync") && args != null && args.length == 2
@@ -602,13 +627,15 @@ class InventoryConsumerIT {
                             && offsets.get(PARTITION) instanceof OffsetAndMetadata offset && offset.offset() == 2
                             && entered.getCount() != 0) {
                         entered.countDown();
-                        if (!release.await(15, TimeUnit.SECONDS)) {
+                        if (!release.await(60, TimeUnit.SECONDS)) {
+                            fixtureTimedOut.set(true);
                             throw new IllegalStateException("fixture timed out before the real commitSync call");
                         }
+                        delegatedInvoked.set(true);
                         try {
                             return method.invoke(consumer, args);
                         } catch (InvocationTargetException failure) {
-                            actualFailure.set(true);
+                            delegatedFailure.set(failure.getCause());
                             throw failure.getCause();
                         }
                     }
