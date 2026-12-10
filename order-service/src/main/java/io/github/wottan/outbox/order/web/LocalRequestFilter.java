@@ -24,6 +24,13 @@ final class LocalRequestFilter extends OncePerRequestFilter {
         String allowedHost = "127.0.0.1:" + request.getLocalPort();
         if (request.getHeader("Origin") != null || !hosts.equals(List.of(allowedHost))) {
             response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            String path = request.getRequestURI();
+            if (path.equals("/api/v1/orders") || path.startsWith("/api/v1/orders/")) {
+                response.setContentType("application/problem+json");
+                response.getWriter().write("""
+                        {"type":"about:blank","title":"Untrusted request","status":403,"code":"UNTRUSTED_REQUEST"}
+                        """);
+            }
             return;
         }
         chain.doFilter(request, response);

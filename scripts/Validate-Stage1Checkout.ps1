@@ -54,7 +54,9 @@ try {
         Remove-Item -LiteralPath $envFile.FullName -Force
     }
     $run = Read-Stage1ImageRun $RecordPath
-    $mavenArguments = @('-B', "-Dpub004.postgres.test-image=$($run.images.postgres.tag)", 'verify')
+    $mavenArguments = @('-B', "-Dpub004.postgres.test-image=$($run.images.postgres.tag)",
+        "-Dpub004.kafka.test-image=$($run.images.kafka.tag)",
+        "-Dpub004.kafka.expected-image-id=$($run.images.kafka.id)", 'verify')
     if ($IsWindows) {
         ./mvnw.cmd @mavenArguments
     } else {

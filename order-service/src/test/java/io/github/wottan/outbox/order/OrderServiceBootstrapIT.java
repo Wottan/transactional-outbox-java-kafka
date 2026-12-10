@@ -18,6 +18,7 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.utility.MountableFile;
@@ -32,6 +33,13 @@ class OrderServiceBootstrapIT {
 
     @Test
     void startsAgainstAnEmptyIsolatedDatabaseAndValidatesOnSecondStart() throws Exception {
+        withDatabase((ownUrl, runtimePassword, migratorPassword, adminPassword) -> {
+            verifyStartup(ownUrl, runtimePassword, migratorPassword);
+            verifyStartup(ownUrl, runtimePassword, migratorPassword);
+        });
+    }
+
+    static void withDatabase(DatabaseScenario scenario) throws Exception {
         String runtimePassword = UUID.randomUUID().toString();
         String migratorPassword = UUID.randomUUID().toString();
         String adminPassword = UUID.randomUUID().toString();
@@ -62,23 +70,30 @@ class OrderServiceBootstrapIT {
             assertDatabaseConnectionDenied(connectionPrefix + "inventory_db", "orders_runtime", runtimePassword);
             assertDatabaseConnectionDenied(connectionPrefix + "postgres", "orders_migrator", migratorPassword);
 
-            verifyStartup(ownUrl, runtimePassword, migratorPassword);
-            verifyStartup(ownUrl, runtimePassword, migratorPassword);
+            scenario.run(ownUrl, runtimePassword, migratorPassword, adminPassword);
         }
     }
 
+    @FunctionalInterface
+    interface DatabaseScenario {
+        void run(String url, String runtimePassword, String migratorPassword, String adminPassword) throws Exception;
+    }
+
+    static ConfigurableApplicationContext start(String url, String runtimePassword, String migratorPassword) {
+        return new SpringApplicationBuilder(OrderServiceApplication.class).run(
+                "--server.port=0",
+                "--spring.datasource.url=" + url,
+                "--spring.datasource.password=" + runtimePassword,
+                "--spring.flyway.url=" + url,
+                "--spring.flyway.password=" + migratorPassword,
+                "--spring.kafka.bootstrap-servers=127.0.0.1:1");
+    }
+
     private static void verifyStartup(String url, String runtimePassword, String migratorPassword) throws Exception {
-        try (var context = new SpringApplicationBuilder(OrderServiceApplication.class)
-                        .run(
-                                "--server.port=0",
-                                "--spring.datasource.url=" + url,
-                                "--spring.datasource.password=" + runtimePassword,
-                                "--spring.flyway.url=" + url,
-                                "--spring.flyway.password=" + migratorPassword,
-                                "--spring.kafka.bootstrap-servers=127.0.0.1:1");
+        try (var context = start(url, runtimePassword, migratorPassword);
                 var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()) {
-            var server = (WebServerApplicationContext) context;
-            URI health = URI.create("http://127.0.0.1:" + server.getWebServer().getPort() + "/actuator/health");
+            int port = ((WebServerApplicationContext) context).getWebServer().getPort();
+            URI health = URI.create("http://127.0.0.1:" + port + "/actuator/health");
             HttpRequest request = HttpRequest.newBuilder(health).timeout(Duration.ofSeconds(5)).build();
             var response = http.send(request, HttpResponse.BodyHandlers.ofString());
             assertEquals(200, response.statusCode());

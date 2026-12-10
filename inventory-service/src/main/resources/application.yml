@@ -34,6 +34,8 @@ spring:
       auto-create: false
     consumer:
       group-id: inventory-orders-v1
+      key-deserializer: org.apache.kafka.common.serialization.ByteArrayDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.ByteArrayDeserializer
       enable-auto-commit: false
       auto-offset-reset: earliest
       max-poll-records: 1

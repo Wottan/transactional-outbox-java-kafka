@@ -32,6 +32,13 @@ class InventoryServiceBootstrapIT {
 
     @Test
     void startsAgainstAnEmptyIsolatedDatabaseAndValidatesOnSecondStart() throws Exception {
+        withDatabase((url, runtimePassword, migratorPassword, adminPassword) -> {
+            verifyStartup(url, runtimePassword, migratorPassword);
+            verifyStartup(url, runtimePassword, migratorPassword);
+        });
+    }
+
+    static void withDatabase(DatabaseScenario scenario) throws Exception {
         String runtimePassword = UUID.randomUUID().toString();
         String migratorPassword = UUID.randomUUID().toString();
         String adminPassword = UUID.randomUUID().toString();
@@ -62,9 +69,13 @@ class InventoryServiceBootstrapIT {
             assertDatabaseConnectionDenied(connectionPrefix + "orders_db", "inventory_runtime", runtimePassword);
             assertDatabaseConnectionDenied(connectionPrefix + "postgres", "inventory_migrator", migratorPassword);
 
-            verifyStartup(ownUrl, runtimePassword, migratorPassword);
-            verifyStartup(ownUrl, runtimePassword, migratorPassword);
+            scenario.run(ownUrl, runtimePassword, migratorPassword, adminPassword);
         }
+    }
+
+    @FunctionalInterface
+    interface DatabaseScenario {
+        void run(String url, String runtimePassword, String migratorPassword, String adminPassword) throws Exception;
     }
 
     private static void verifyStartup(String url, String runtimePassword, String migratorPassword) throws Exception {

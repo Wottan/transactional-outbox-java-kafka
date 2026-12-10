@@ -160,6 +160,14 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/Validate-Stage1Checkout.ps1 -Reuse -RecordPath (Join-Path $env:STAGE1_EVIDENCE 'run.json')
+      - name: Run distributed Stage 5 scenarios on the prepared images
+        id: stage5
+        if: ${{ success() && steps.tests.outcome == 'success' }}
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          ./scripts/Invoke-Stage5Scenarios.ps1 -RecordPath (Join-Path $env:STAGE1_EVIDENCE 'run.json') `
+            -EvidenceDirectory $env:STAGE1_EVIDENCE -OrderCount 3
       - name: Record step and test outcomes
         if: ${{ always() }}
         shell: pwsh
@@ -169,12 +177,19 @@ jobs:
           KAFKA_SMOKE_OUTCOME: ${{ steps.kafka_smoke.outcome }}
           SBOM_OUTCOME: ${{ steps.sbom.outcome }}
           TEST_OUTCOME: ${{ steps.tests.outcome }}
+          STAGE5_OUTCOME: ${{ steps.stage5.outcome }}
         run: |
           New-Item -ItemType Directory -Force -Path $env:STAGE1_EVIDENCE | Out-Null
           $reports = @(foreach ($module in 'order-service', 'inventory-service') {
             foreach ($engine in 'surefire', 'failsafe') {
               foreach ($file in Get-ChildItem "$module/target/$engine-reports" -Filter 'TEST-*.xml' -ErrorAction SilentlyContinue) {
                 $suite = ([xml](Get-Content -LiteralPath $file.FullName -Raw)).testsuite
+                $reportDirectory = Join-Path $env:STAGE1_EVIDENCE 'maven-reports'
+                New-Item -ItemType Directory -Force -Path $reportDirectory | Out-Null
+                Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $reportDirectory "$module-$engine-$($file.Name)") -Force
+                foreach ($textReport in Get-ChildItem $file.DirectoryName -Filter '*.txt' -ErrorAction SilentlyContinue) {
+                  Copy-Item -LiteralPath $textReport.FullName -Destination (Join-Path $reportDirectory "$module-$engine-$($textReport.Name)") -Force
+                }
                 @{
                   module = $module; engine = $engine; tests = [int]$suite.tests
                   failures = [int]$suite.failures; errors = [int]$suite.errors; skipped = [int]$suite.skipped
@@ -185,7 +200,7 @@ jobs:
           @{
             commit = $env:GITHUB_SHA; prepare = $env:PREPARE_OUTCOME; security = $env:SECURITY_OUTCOME
             kafkaSmoke = $env:KAFKA_SMOKE_OUTCOME
-            sbom = $env:SBOM_OUTCOME; tests = $env:TEST_OUTCOME; suites = $reports
+            sbom = $env:SBOM_OUTCOME; tests = $env:TEST_OUTCOME; stage5 = $env:STAGE5_OUTCOME; suites = $reports
           } | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $env:STAGE1_EVIDENCE 'results.json')
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ always() }}
