@@ -12,12 +12,12 @@ import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.model.ExposedPort;
 import com.github.dockerjava.api.model.Frame;
+import com.github.dockerjava.api.model.Ports;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.Consumer;
@@ -49,14 +50,12 @@ import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.event.ConsumerStoppedEvent;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.testcontainers.DockerClientFactory;
-import org.testcontainers.containers.BindMode;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
@@ -327,17 +326,26 @@ class InventoryConsumerIT {
     }
 
     @Test
-    void realBrokerOutageDuringCommitSyncPreservesEffectAcrossAmbiguousOutcome(@TempDir Path kafkaDataDirectory)
-            throws Exception {
+    void realBrokerOutageDuringCommitSyncPreservesEffectAcrossAmbiguousOutcome() throws Exception {
         var image = DockerImageName.parse(System.getProperty("pub004.kafka.test-image",
                 "apache/kafka@sha256:8f325fc00143fed78eabe00b033a86747078bb06edc21345d06651f77ae44f30"))
                 .asCompatibleSubstituteFor("apache/kafka");
         int kafkaHostPort = reserveHostPort();
-        var kafka = new StableEndpointKafkaContainer(image, kafkaHostPort);
+        var kafka = new KafkaContainer(image);
+        kafka.withCreateContainerCmdModifier(command -> {
+            var singleKafkaBinding = new Ports(
+                    new ExposedPort(9092), Ports.Binding.bindPort(kafkaHostPort));
+            command.withHostConfig(command.getHostConfig().withPortBindings(singleKafkaBinding));
+        });
         kafka.withEnv("KAFKA_LOG_DIRS", "/var/lib/kafka/data");
-        kafka.withFileSystemBind(kafkaDataDirectory.toString(), "/var/lib/kafka/data", BindMode.READ_WRITE);
         try (kafka) {
             kafka.start();
+            var storageAccess = kafka.execInContainer("sh", "-ec",
+                    "test \"$(id -u)\" = 1000 && test \"$(id -g)\" = 1000 "
+                            + "&& test -r /var/lib/kafka/data && test -w /var/lib/kafka/data "
+                            + "&& id && stat -c '%u:%g %a %n' /var/lib/kafka/data");
+            assertEquals(0, storageAccess.getExitCode(), storageAccess::getStderr);
+            System.out.printf("P11 Kafka data access as appuser: %s%n", storageAccess.getStdout().trim());
             String stableBootstrap = kafka.getHost() + ":" + kafkaHostPort;
             var settings = Map.<String, Object>of("bootstrap.servers", stableBootstrap);
             try (var admin = Admin.create(settings);
@@ -351,7 +359,7 @@ class InventoryConsumerIT {
                                     "--server.port=0", "--inventory.listener.enabled=false",
                                     "--spring.datasource.url=" + url, "--spring.datasource.password=" + runtime,
                                     "--spring.flyway.url=" + url, "--spring.flyway.password=" + migrator,
-                                    "--spring.kafka.bootstrap-servers=" + kafka.getBootstrapServers(),
+                                    "--spring.kafka.bootstrap-servers=" + stableBootstrap,
                                     "--spring.kafka.consumer.properties.default.api.timeout.ms=10000",
                                     "--spring.kafka.consumer.properties.request.timeout.ms=5000");
                             var observer = DriverManager.getConnection(url, "postgres", adminPassword)) {
@@ -383,6 +391,8 @@ class InventoryConsumerIT {
                         String expectedImageId = System.getProperty("pub004.kafka.expected-image-id");
                         KafkaContainerIdentity identityBefore = inspectKafkaContainer(
                                 docker, containerId, kafkaHostPort, expectedImageId, "running");
+                        String endpointBefore = inspectActiveKafkaEndpoint(docker, containerId, kafkaHostPort);
+                        System.out.printf("P11 Kafka effective endpoint before stop=%s%n", endpointBefore);
                         boolean brokerStopped = false;
                         try {
                             // Allow a controlled broker shutdown so the same persisted log can recover cleanly.
@@ -390,12 +400,12 @@ class InventoryConsumerIT {
                             brokerStopped = true;
                             await(() -> "exited".equals(
                                             docker.inspectContainerCmd(containerId).exec().getState().getStatus()),
-                                    "the same Kafka container to stop without removing its endpoint or storage",
+                                    "the same Kafka container to stop without removing its storage",
                                     Duration.ofSeconds(20));
                             KafkaContainerIdentity identityStopped = inspectKafkaContainer(
                                     docker, containerId, kafkaHostPort, expectedImageId, "exited");
                             assertEquals(identityBefore, identityStopped,
-                                    "the stopped broker must retain its container, image, published endpoint and data mount");
+                                    "the stopped broker must retain its container, image, port configuration and data mount");
                             releaseCommit.countDown();
                             await(() -> fixtureTimedOut.get() || delegatedCommitFailure.get() != null,
                                     "the delegated commitSync result or an explicit fixture timeout",
@@ -424,13 +434,16 @@ class InventoryConsumerIT {
                                 KafkaContainerIdentity identityAfterStart = inspectKafkaContainer(
                                         docker, containerId, kafkaHostPort, expectedImageId, "running");
                                 assertEquals(identityBefore, identityAfterStart,
-                                        "the restart must retain the same container, image, endpoint and storage mount");
-                                awaitKafkaListener(kafka.getHost(), kafkaHostPort, Duration.ofSeconds(120));
+                                        "the restart must retain the same container, image, port configuration and storage mount");
+                                String endpointAfter = inspectActiveKafkaEndpoint(docker, containerId, kafkaHostPort);
+                                assertEquals(endpointBefore, endpointAfter,
+                                        "the effective Kafka endpoint must remain stable across stop/start");
                                 var recoverySettings = Map.<String, Object>of(
                                         "bootstrap.servers", stableBootstrap,
                                         "request.timeout.ms", 1_000,
                                         "default.api.timeout.ms", 2_000);
                                 try (var recoveredAdmin = Admin.create(recoverySettings)) {
+                                    awaitKafkaAdmin(recoveredAdmin, Duration.ofSeconds(120));
                                     String recoveredClusterId = recoveredAdmin.describeCluster().clusterId()
                                             .get(10, TimeUnit.SECONDS);
                                     assertEquals(clusterIdBefore, recoveredClusterId,
@@ -750,16 +763,8 @@ class InventoryConsumerIT {
         return offsets.containsKey(PARTITION) ? offsets.get(PARTITION).offset() : -1;
     }
 
-    private static int reserveHostPort() throws IOException {
-        try (var socket = new ServerSocket()) {
-            socket.setReuseAddress(false);
-            socket.bind(new InetSocketAddress("127.0.0.1", 0));
-            return socket.getLocalPort();
-        }
-    }
-
     private static KafkaContainerIdentity inspectKafkaContainer(
-            com.github.dockerjava.api.DockerClient docker, String containerId, int hostPort,
+            com.github.dockerjava.api.DockerClient docker, String containerId, int expectedHostPort,
             String expectedImageId, String expectedStatus) {
         var inspect = docker.inspectContainerCmd(containerId).exec();
         assertEquals(containerId, inspect.getId(), "P11 must reuse the same Kafka container");
@@ -767,36 +772,73 @@ class InventoryConsumerIT {
         if (expectedImageId != null) {
             assertEquals(expectedImageId, inspect.getImageId(), "P11 must keep the Kafka image scanned by this run");
         }
-        var bindings = inspect.getNetworkSettings().getPorts().getBindings().get(new ExposedPort(9092));
-        assertNotNull(bindings, "Docker inspect must report the Kafka port publication");
-        assertEquals(1, bindings.length, "Kafka must retain one stable published endpoint");
-        assertEquals(Integer.toString(hostPort), bindings[0].getHostPortSpec(),
-                "Kafka's Docker-published port must match the fixed endpoint used by the test");
-        String mount = inspect.getMounts().stream()
+        var portBindings = inspect.getHostConfig().getPortBindings();
+        var kafkaBindings = portBindings == null ? null : portBindings.getBindings().get(new ExposedPort(9092));
+        assertNotNull(kafkaBindings, "HostConfig must retain one explicit Kafka host-port binding");
+        assertEquals(1, kafkaBindings.length, "HostConfig must contain exactly one Kafka host-port binding");
+        assertEquals(Integer.toString(expectedHostPort), kafkaBindings[0].getHostPortSpec(),
+                "HostConfig must preserve the configured Kafka host port");
+        String portConfiguration = Arrays.stream(kafkaBindings)
+                .map(binding -> binding.getHostIp() + ":" + binding.getHostPortSpec())
+                .sorted()
+                .reduce((left, right) -> left + "," + right)
+                .orElse("<none>");
+        var dataMount = inspect.getMounts().stream()
                 .filter(item -> "/var/lib/kafka/data".equals(item.getDestination().getPath()))
-                .map(item -> item.getSource() + "->" + item.getDestination().getPath())
                 .findFirst().orElse(null);
-        assertNotNull(mount, "Docker inspect must show persistent Kafka log storage");
+        assertNotNull(dataMount, "Docker inspect must show persistent Kafka log storage");
+        assertNotNull(dataMount.getName(),
+                "Kafka must use its Docker-managed image volume instead of a host bind mount");
+        assertFalse(dataMount.getName().isBlank(), "Docker must report the managed volume name");
+        String mount = dataMount.getSource() + "->" + dataMount.getDestination().getPath();
         var identity = new KafkaContainerIdentity(
-                inspect.getId(), inspect.getImageId(), bindings[0].getHostIp() + ":" + bindings[0].getHostPortSpec(), mount);
-        System.out.printf("P11 Kafka inspect state=%s container=%s image=%s endpoint=%s data=%s%n",
-                expectedStatus, identity.containerId(), identity.imageId(), identity.publishedEndpoint(), identity.dataMount());
+                inspect.getId(), inspect.getImageId(), portConfiguration, mount);
+        System.out.printf("P11 Kafka persistent inspect state=%s container=%s image=%s portConfig=%s data=%s%n",
+                expectedStatus, identity.containerId(), identity.imageId(), identity.portConfiguration(), identity.dataMount());
         return identity;
     }
 
-    private static void awaitKafkaListener(String host, int port, Duration timeout) throws Exception {
+    private static String inspectActiveKafkaEndpoint(
+            com.github.dockerjava.api.DockerClient docker, String containerId, int expectedHostPort) {
+        var inspect = docker.inspectContainerCmd(containerId).exec();
+        assertEquals("running", inspect.getState().getStatus(), "Kafka endpoint is inspected only while running");
+        var activeBindings = inspect.getNetworkSettings().getPorts().getBindings();
+        var bindings = activeBindings == null ? null : activeBindings.get(new ExposedPort(9092));
+        assertNotNull(bindings, "Docker inspect must report the Kafka port publication");
+        assertTrue(bindings.length > 0, "Kafka must retain at least one published endpoint");
+        assertTrue(Arrays.stream(bindings)
+                        .allMatch(binding -> Integer.toString(expectedHostPort).equals(binding.getHostPortSpec())),
+                "Every host-address binding must retain Kafka's original published port");
+        String endpoint = Arrays.stream(bindings)
+                .map(binding -> binding.getHostIp() + ":" + binding.getHostPortSpec())
+                .sorted()
+                .reduce((left, right) -> left + "," + right)
+                .orElseThrow();
+        System.out.printf("P11 Kafka active endpoint container=%s endpoint=%s%n", containerId, endpoint);
+        return endpoint;
+    }
+
+    private static void awaitKafkaAdmin(Admin admin, Duration timeout) throws Exception {
         long deadline = System.nanoTime() + timeout.toNanos();
-        IOException lastFailure = null;
+        Throwable lastFailure = null;
         while (System.nanoTime() < deadline) {
-            try (var socket = new java.net.Socket()) {
-                socket.connect(new InetSocketAddress(host, port), 500);
+            try {
+                admin.describeCluster().clusterId().get(2, TimeUnit.SECONDS);
                 return;
-            } catch (IOException unavailable) {
+            } catch (Exception unavailable) {
                 lastFailure = unavailable;
-                Thread.sleep(500);
+                Thread.sleep(250);
             }
         }
-        throw new AssertionError("Kafka published TCP endpoint did not recover within " + timeout, lastFailure);
+        throw new AssertionError("Kafka Admin did not become available within " + timeout, lastFailure);
+    }
+
+    private static int reserveHostPort() throws IOException {
+        try (var socket = new ServerSocket()) {
+            socket.setReuseAddress(false);
+            socket.bind(new InetSocketAddress("127.0.0.1", 0));
+            return socket.getLocalPort();
+        }
     }
 
     private static String topicClusterId(Admin admin) throws Exception {
@@ -877,25 +919,10 @@ class InventoryConsumerIT {
         boolean get() throws Exception;
     }
 
-    private record KafkaContainerIdentity(String containerId, String imageId, String publishedEndpoint,
+    private record KafkaContainerIdentity(String containerId, String imageId, String portConfiguration,
                                           String dataMount) { }
 
     private record TopicIdentity(org.apache.kafka.common.Uuid topicId, List<String> partitions) { }
-
-    private static final class StableEndpointKafkaContainer extends KafkaContainer {
-        private final int hostPort;
-
-        private StableEndpointKafkaContainer(DockerImageName image, int hostPort) {
-            super(image);
-            this.hostPort = hostPort;
-        }
-
-        @Override
-        protected void configure() {
-            super.configure();
-            addFixedExposedPort(hostPort, 9092);
-        }
-    }
 
     record Message(UUID eventId, UUID aggregateId, String value, Instant occurredAt) {
         Message(UUID eventId, UUID aggregateId, String value) {
