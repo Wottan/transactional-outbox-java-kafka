@@ -121,6 +121,10 @@ function Get-BarrierBackendPid {
     Invoke-Psql 'orders_db' "SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid WHERE l.locktype='advisory' AND l.objid=424242 AND l.granted AND a.wait_event='PgSleep' LIMIT 1"
 }
 
+function Get-RelayBarrierBackendPid {
+    Invoke-Psql 'orders_db' "SELECT a.pid FROM pg_stat_activity a WHERE a.wait_event_type='Lock' AND a.wait_event='advisory' AND ltrim(a.query) LIKE 'UPDATE orders_app.outbox_events%' AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid=ANY(pg_blocking_pids(a.pid)) AND l.locktype='advisory' AND l.objid=424242 AND l.granted) LIMIT 1"
+}
+
 function Get-InventoryRow([string]$EventId) {
     Invoke-Psql 'inventory_db' "SELECT aggregate_id, event_id, correlation_id, outcome, first_topic, first_partition, first_offset FROM inventory_app.processed_order_events WHERE event_id='$EventId'"
 }
@@ -160,6 +164,10 @@ try {
             throw "$service used an image different from the scanned preparation run."
         }
     }
+    Invoke-Psql 'inventory_db' "ALTER DATABASE orders_db SET client_connection_check_interval = '100ms'" | Out-Null
+    $connectionCheckInterval = (Invoke-Psql 'orders_db' 'SHOW client_connection_check_interval').Trim()
+    if ($connectionCheckInterval -cne '100ms') { throw "Unexpected orders_db client_connection_check_interval: $connectionCheckInterval" }
+    Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'p05-client-connection-check-interval.txt') -Value $connectionCheckInterval
     $script:root = $root
     $script:EvidenceDirectory = $EvidenceDirectory
     $script:ordersUrl = 'jdbc:postgresql://127.0.0.1:35432/orders_db'
@@ -243,7 +251,10 @@ CREATE TRIGGER stage5_hold_after_broker_ack BEFORE UPDATE ON orders_app.outbox_e
     $crashOrder = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:38081/api/v1/orders' -ContentType 'application/json' -Body $body -TimeoutSec 10
     $crashRows = (Get-OrderRows ([string]$crashOrder.orderId)) -split '\|'
     $crashEventId = $crashRows[2]
-    Wait-Until { [int](Invoke-Psql 'orders_db' "SELECT count(*) FROM pg_stat_activity a WHERE a.wait_event_type='Lock' AND ltrim(a.query) LIKE 'UPDATE orders_app.outbox_events%' AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid=ANY(pg_blocking_pids(a.pid)) AND l.locktype='advisory' AND l.objid=424242 AND l.granted)") -ge 1 } 'P05 relay transaction blocked after broker ACK' 15
+    Wait-Until { [bool](Get-RelayBarrierBackendPid) } 'P05 relay transaction blocked after broker ACK' 15
+    $relayBackendPid = [int](Get-RelayBarrierBackendPid)
+    $relayBackendBeforeCrash = (Invoke-Psql 'orders_db' "SELECT pid||'|'||state||'|'||wait_event_type||'|'||wait_event FROM pg_stat_activity WHERE pid=$relayBackendPid").Trim()
+    if (!$relayBackendBeforeCrash) { throw 'P05 relay SQL backend disappeared before the process crash.' }
     $preCrash = (Get-OrderRows ([string]$crashOrder.orderId)) -split '\|'
     if ($preCrash[4] -cne 'IN_FLIGHT' -or (Get-RelayAttempt $crashEventId) -ne 1) { throw 'P05 outbox row was not recoverable after its first claim.' }
     Stop-Process -Id $orderProcess.Id -Force
@@ -251,7 +262,16 @@ CREATE TRIGGER stage5_hold_after_broker_ack BEFORE UPDATE ON orders_app.outbox_e
     $orderProcess.Refresh()
     if (!$orderProcess.HasExited) { throw 'P05 relay process did not terminate after the forced stop.' }
     $orderProcess = $null
-    Wait-Until { [int](Invoke-Psql 'orders_db' "SELECT count(*) FROM pg_stat_activity a WHERE a.wait_event_type='Lock' AND ltrim(a.query) LIKE 'UPDATE orders_app.outbox_events%' AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid=ANY(pg_blocking_pids(a.pid)) AND l.locktype='advisory' AND l.objid=424242 AND l.granted)") -eq 0 } 'P05 transaction rollback after OS process death' 20
+    Wait-Until { [int](Invoke-Psql 'orders_db' "SELECT count(*) FROM pg_stat_activity WHERE pid=$relayBackendPid") -eq 0 } 'P05 relay SQL backend termination and transaction rollback after OS process death' 20
+    $afterCrash = (Get-OrderRows ([string]$crashOrder.orderId)) -split '\|'
+    if ($afterCrash[4] -cne 'IN_FLIGHT' -or $afterCrash[5] -or $afterCrash[6] -or $afterCrash[7] -or (Get-RelayAttempt $crashEventId) -ne 1) {
+        throw 'P05 relay transaction did not roll back to the committed recoverable IN_FLIGHT state.'
+    }
+    @{relayBackendPid=$relayBackendPid;relayBackendBeforeCrash=$relayBackendBeforeCrash;relayProcessExited=$true;
+        relayBackendTerminated=$true;outboxStatusAfterRollback=$afterCrash[4];publishedTopicAfterRollback=$afterCrash[5];
+        publishedPartitionAfterRollback=$afterCrash[6];publishedOffsetAfterRollback=$afterCrash[7];attemptCountAfterRollback=1;
+        clientConnectionCheckInterval=$connectionCheckInterval} |
+        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'p05-relay-rollback.json')
     Invoke-Psql 'orders_db' "SELECT pg_terminate_backend($blockerBackendPid)" | Out-Null
     $blockerBackendPid = $null
     Wait-Until { (Invoke-Psql 'orders_db' "SELECT (lease_until <= statement_timestamp())::int FROM orders_app.outbox_events WHERE event_id='$crashEventId'") -eq '1' } 'P05 measured lease expiration' 70
