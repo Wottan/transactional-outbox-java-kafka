@@ -38,7 +38,9 @@ import com.github.dockerjava.api.model.ExposedPort;
 import com.github.dockerjava.api.model.Frame;
 import com.github.dockerjava.api.model.Ports;
 import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.Config;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -354,6 +356,7 @@ class InventoryConsumerIT {
                         .all().get(15, TimeUnit.SECONDS);
                 String clusterIdBefore = topicClusterId(admin);
                 TopicIdentity topicBefore = topicIdentity(admin);
+                assertBrokerSessionTimeoutRange(admin, 10_000);
                 InventoryServiceBootstrapIT.withDatabase((url, runtime, migrator, adminPassword) -> {
                     try (var context = new SpringApplicationBuilder(InventoryServiceApplication.class).run(
                                     "--server.port=0", "--inventory.listener.enabled=false",
@@ -361,7 +364,9 @@ class InventoryConsumerIT {
                                     "--spring.flyway.url=" + url, "--spring.flyway.password=" + migrator,
                                     "--spring.kafka.bootstrap-servers=" + stableBootstrap,
                                     "--spring.kafka.consumer.properties.default.api.timeout.ms=10000",
-                                    "--spring.kafka.consumer.properties.request.timeout.ms=5000");
+                                    "--spring.kafka.consumer.properties.request.timeout.ms=5000",
+                                    "--spring.kafka.consumer.properties.session.timeout.ms=10000",
+                                    "--spring.kafka.consumer.properties.heartbeat.interval.ms=3000");
                             var observer = DriverManager.getConnection(url, "postgres", adminPassword)) {
                         try (var sql = observer.createStatement()) {
                             sql.execute("INSERT INTO inventory_app.inventory_stock VALUES ('LAB-A', 10, now())");
@@ -372,6 +377,12 @@ class InventoryConsumerIT {
                         var delegatedCommitInvoked = new AtomicBoolean();
                         var delegatedCommitFailure = new AtomicReference<Throwable>();
                         var consumerFactory = context.getBean(DefaultKafkaConsumerFactory.class);
+                        assertEquals("10000", String.valueOf(
+                                        consumerFactory.getConfigurationProperties().get("session.timeout.ms")),
+                                "P11 must use its fixture-only session timeout");
+                        assertEquals("3000", String.valueOf(
+                                        consumerFactory.getConfigurationProperties().get("heartbeat.interval.ms")),
+                                "P11 heartbeat interval must be compatible with its session timeout");
                         addCommitGate(consumerFactory, commitEntered, releaseCommit,
                                 fixtureTimedOut, delegatedCommitInvoked, delegatedCommitFailure);
                         var listener = context.getBean(KafkaListenerEndpointRegistry.class)
@@ -843,6 +854,22 @@ class InventoryConsumerIT {
 
     private static String topicClusterId(Admin admin) throws Exception {
         return admin.describeCluster().clusterId().get(10, TimeUnit.SECONDS);
+    }
+
+    private static void assertBrokerSessionTimeoutRange(Admin admin, int requestedSessionTimeout) throws Exception {
+        int brokerId = admin.describeCluster().nodes().get(10, TimeUnit.SECONDS).iterator().next().id();
+        var resource = new ConfigResource(ConfigResource.Type.BROKER, Integer.toString(brokerId));
+        Config brokerConfig = admin.describeConfigs(List.of(resource)).all().get(10, TimeUnit.SECONDS).get(resource);
+        assertNotNull(brokerConfig, "Kafka broker configuration must be inspectable");
+        int minimum = Integer.parseInt(brokerConfig.get("group.min.session.timeout.ms").value());
+        int maximum = Integer.parseInt(brokerConfig.get("group.max.session.timeout.ms").value());
+        assertTrue(requestedSessionTimeout >= minimum && requestedSessionTimeout <= maximum,
+                () -> "P11 session timeout " + requestedSessionTimeout
+                        + " must be within broker bounds [" + minimum + ", " + maximum + "]");
+        assertTrue(3_000 <= requestedSessionTimeout / 3,
+                "P11 heartbeat interval must not exceed one third of the fixture session timeout");
+        System.out.printf("P11 Kafka broker session timeout bounds=[%d,%d], fixture session=%d, heartbeat=3000ms%n",
+                minimum, maximum, requestedSessionTimeout);
     }
 
     private static TopicIdentity topicIdentity(Admin admin) throws Exception {
