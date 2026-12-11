@@ -1,0 +1,58 @@
+server:
+  address: 127.0.0.1
+  port: 38081
+  forward-headers-strategy: none
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-binding-errors: never
+
+spring:
+  application:
+    name: order-service
+  datasource:
+    url: ${ORDERS_DB_URL:jdbc:postgresql://127.0.0.1:35432/orders_db}
+    username: orders_runtime
+    password: ${ORDERS_DB_RUNTIME_PASSWORD}
+    hikari:
+      connection-timeout: 1000
+      schema: orders_app
+      data-source-properties:
+        socketTimeout: 5
+  flyway:
+    url: ${ORDERS_DB_URL:jdbc:postgresql://127.0.0.1:35432/orders_db}
+    user: orders_migrator
+    password: ${ORDERS_DB_MIGRATOR_PASSWORD}
+    default-schema: orders_app
+    create-schemas: false
+    clean-disabled: true
+    validate-on-migrate: true
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:39092}
+    admin:
+      fail-fast: false
+      auto-create: false
+    producer:
+      acks: all
+      retries: 2147483647
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.ByteArraySerializer
+      properties:
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5
+        max.block.ms: 5000
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 15000
+
+management:
+  endpoints:
+    access:
+      default: none
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      access: read-only
+      show-details: never
+      show-components: never

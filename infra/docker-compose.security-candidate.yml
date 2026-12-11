@@ -1,0 +1,19 @@
+name: pub004-stage1-security-candidate
+
+services:
+  postgres:
+    image: "${PUB004_POSTGRES_IMAGE:?Set PUB004_POSTGRES_IMAGE from the verified run}"
+    platform: linux/amd64
+    pull_policy: never
+  postgres-bootstrap:
+    image: "${PUB004_POSTGRES_IMAGE:?Set PUB004_POSTGRES_IMAGE from the verified run}"
+    platform: linux/amd64
+    pull_policy: never
+  kafka:
+    image: "${PUB004_KAFKA_IMAGE:?Set PUB004_KAFKA_IMAGE from the verified run}"
+    platform: linux/amd64
+    pull_policy: never
+  kafka-bootstrap:
+    image: "${PUB004_KAFKA_IMAGE:?Set PUB004_KAFKA_IMAGE from the verified run}"
+    platform: linux/amd64
+    pull_policy: never

@@ -1,0 +1,86 @@
+name: pub004-outbox
+
+services:
+  postgres:
+    image: postgres:16.16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the local environment}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-35432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  postgres-bootstrap:
+    image: postgres:16.16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the local environment}
+      ORDERS_DB_RUNTIME_PASSWORD: ${ORDERS_DB_RUNTIME_PASSWORD:?Set ORDERS_DB_RUNTIME_PASSWORD in the local environment}
+      ORDERS_DB_MIGRATOR_PASSWORD: ${ORDERS_DB_MIGRATOR_PASSWORD:?Set ORDERS_DB_MIGRATOR_PASSWORD in the local environment}
+      INVENTORY_DB_RUNTIME_PASSWORD: ${INVENTORY_DB_RUNTIME_PASSWORD:?Set INVENTORY_DB_RUNTIME_PASSWORD in the local environment}
+      INVENTORY_DB_MIGRATOR_PASSWORD: ${INVENTORY_DB_MIGRATOR_PASSWORD:?Set INVENTORY_DB_MIGRATOR_PASSWORD in the local environment}
+    entrypoint: ["sh", "/bootstrap/bootstrap.sh"]
+    volumes:
+      - ./bootstrap/postgres:/bootstrap:ro
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  kafka:
+    image: apache/kafka:4.1.2@sha256:5cc2a2fd93fa2687b44015eee04fb2c3edd9e526bd64bf8bec5ff1e268772e0e
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:39092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://127.0.0.1:${KAFKA_HOST_PORT:-39092}
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_OFFSETS_RETENTION_MINUTES: "10080"
+      KAFKA_OFFSETS_RETENTION_CHECK_INTERVAL_MS: "600000"
+      KAFKA_MIN_INSYNC_REPLICAS: "1"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    ports:
+      - "127.0.0.1:${KAFKA_HOST_PORT:-39092}:39092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    tmpfs:
+      - /etc/kafka/secrets
+      - /mnt/shared/config
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "kafka:9092"]
+      interval: 5s
+      timeout: 10s
+      start_period: 10s
+      retries: 25
+
+  kafka-bootstrap:
+    image: apache/kafka:4.1.2@sha256:5cc2a2fd93fa2687b44015eee04fb2c3edd9e526bd64bf8bec5ff1e268772e0e
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["sh", "/bootstrap/topic.sh"]
+    volumes:
+      - ./bootstrap/kafka:/bootstrap:ro
+    tmpfs:
+      - /var/lib/kafka/data
+      - /etc/kafka/secrets
+      - /mnt/shared/config
+
+volumes:
+  postgres_data:
+  kafka_data:

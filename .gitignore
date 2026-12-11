@@ -1,0 +1,41 @@
+# Java / Maven
+**/target/
+# Frontend
+**/node_modules/
+**/dist/
+**/coverage/
+**/playwright-report/
+**/test-results/
+# Local and sensitive
+.env
+.env.*
+!.env.example
+*.log
+.idea/
+.vscode/
+.DS_Store
+# Secrets and local credentials
+*.pem
+*.key
+**/.secrets/
+# Database
+**/postgres-data/
+# Python validation helpers
+**/__pycache__/
+*.pyc
+
+# Local Factory and verification artifacts
+/AGENTS.md
+/.agents/
+/.codex/
+/factory/
+/.harness-map.md
+/docs/product/requirements.md
+/docs/tasks/
+/.stage1-tools/
+**/kafka-data/
+**/.local-data/
+**/replay-data/
+*.jks
+*.p12
+*.pfx

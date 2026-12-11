@@ -1,0 +1,16 @@
+{
+  "eventId": "123e4567-e89b-42d3-a456-426614174001",
+  "eventType": "OrderCreated",
+  "eventVersion": 1,
+  "aggregateId": "123e4567-e89b-42d3-a456-426614174000",
+  "occurredAt": "2026-12-06T12:30:00Z",
+  "correlationId": "123e4567-e89b-42d3-a456-426614174002",
+  "payload": {
+    "items": [
+      {
+        "sku": "LAB-A",
+        "quantity": 2
+      }
+    ]
+  }
+}
