@@ -46,6 +46,10 @@ sequenceDiagram
 
 Los servicios son procesos independientes y usan bases lógicamente separadas. La Outbox no se purga en el MVP; las filas pendientes y bloqueadas se conservan. Los marcadores de deduplicación tampoco se purgan. El topic tiene tres particiones; Kafka ordena dentro de cada partición. No se promete orden global ni orden de aplicación entre particiones.
 
+## Publicaciones técnicas relacionadas
+
+Ivan Suchan compara dos formas de publicar eventos de la Outbox en [Transactional Outbox: Polling Publisher vs. CDC con Debezium](https://ivansuchan.hashnode.dev/transactional-outbox-polling-publisher-vs-cdc-con-debezium). El artículo complementa el análisis arquitectónico del laboratorio, que utiliza Polling Publisher y no implementa captura de cambios (CDC).
+
 ## Requisitos locales
 
 - Windows o Linux x64 con PowerShell 7.2 o superior.
